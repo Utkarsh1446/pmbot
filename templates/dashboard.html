@@ -1,0 +1,523 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Polymarket Trading Bot</title>
+    <link rel="stylesheet" href="/static/style.css">
+    <script src="https://cdn.socket.io/4.6.0/socket.io.min.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+    <script
+        src="https://cdn.jsdelivr.net/npm/chartjs-adapter-date-fns/dist/chartjs-adapter-date-fns.bundle.min.js"></script>
+    <style>
+        /* Additional styles for fleet view */
+        .market-card {
+            background: #161b22;
+            border: 1px solid #30363d;
+            border-radius: 8px;
+            padding: 1rem;
+            margin-bottom: 1rem;
+            animation: fadeIn 0.3s ease;
+        }
+
+        .market-header {
+            display: flex;
+            justify-content: space-between;
+            align-items: center;
+            border-bottom: 1px solid #30363d;
+            padding-bottom: 0.5rem;
+            margin-bottom: 0.5rem;
+        }
+
+        .market-title {
+            font-size: 1.1rem;
+            font-weight: 600;
+            color: #c9d1d9;
+        }
+
+        .market-slug {
+            font-size: 0.8rem;
+            color: #8b949e;
+        }
+
+        .market-grid {
+            display: grid;
+            grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+            gap: 1rem;
+        }
+
+        .sub-card {
+            background: #0d1117;
+            padding: 0.8rem;
+            border-radius: 6px;
+        }
+
+        .sub-label {
+            font-size: 0.75rem;
+            color: #8b949e;
+            margin-bottom: 0.2rem;
+        }
+
+        .sub-value {
+            font-size: 1.2rem;
+            font-weight: 500;
+            font-family: 'SF Mono', monospace;
+        }
+
+        .price-row {
+            display: flex;
+            justify-content: space-between;
+        }
+
+        .tag {
+            padding: 2px 6px;
+            border-radius: 4px;
+            font-size: 0.7rem;
+            font-weight: 600;
+        }
+
+        .tag.yes {
+            background: rgba(63, 185, 80, 0.2);
+            color: #3fb950;
+        }
+
+        .tag.no {
+            background: rgba(248, 81, 73, 0.2);
+            color: #f85149;
+        }
+
+        .locked-status {
+            color: #e3b341;
+            font-weight: 600;
+        }
+
+        .locked-status.active {
+            color: #3fb950;
+        }
+    </style>
+</head>
+
+<body>
+    <div class="container">
+        <!-- Header -->
+        <header class="header">
+            <h1>🤖 PolyBot Fleet</h1>
+            <div class="status-badge" id="status-badge">Disconnected</div>
+        </header>
+
+        <!-- Controls -->
+        <section class="controls">
+            <div class="control-group">
+                <label>Strategy</label>
+                <select id="strategy">
+                    <option value="delta_neutral" selected>Hybrid (Best)</option>
+                    <option value="asymmetric">Asymmetric Legacy</option>
+                </select>
+            </div>
+            <div class="control-group">
+                <label>Balance ($)</label>
+                <input type="number" id="balance" value="1000" min="100">
+            </div>
+            <div class="control-group">
+                <label>Max Pos ($)</label>
+                <input type="number" id="max-position" value="100" min="10">
+            </div>
+            <button class="btn btn-start" id="btn-start" onclick="startTrading()">▶ Start Fleet</button>
+            <button class="btn btn-stop" id="btn-stop" onclick="stopTrading()" disabled>⏹ Stop</button>
+            <button class="btn btn-reset" id="btn-reset" onclick="resetData()">🗑️ Reset</button>
+        </section>
+
+        <!-- Active Markets Fleet -->
+        <section id="fleet-section">
+            <h2 id="fleet-header">Waiting for markets...</h2>
+            <div id="markets-container">
+                <!-- Market cards injected here -->
+            </div>
+        </section>
+
+        <!-- Global Stats Summary -->
+        <section class="markets-section" id="past-markets-section" style="margin-top: 2rem;">
+            <h2>📜 Past Markets</h2>
+            <div class="markets-grid" id="past-markets-container">
+                <!-- Resolved market cards go here -->
+            </div>
+        </section>
+
+        <section class="stats-summary-section">
+            <h2>🏆 Fleet Performance</h2>
+            <div class="stats-grid">
+                <div class="stat-card">
+                    <div class="stat-label">Net PnL</div>
+                    <div class="stat-value" id="net-pnl">$0.00</div>
+                </div>
+                <div class="stat-card">
+                    <div class="stat-label">Total Balance</div>
+                    <div class="stat-value" id="total-balance">$1000.00</div>
+                </div>
+            </div>
+        </section>
+
+        <!-- Recent Trades -->
+        <section class="trades-section">
+            <h2>📝 Recent Activity</h2>
+            <div class="trades-list" id="trades-list">
+                <div class="trade-placeholder">No trades yet.</div>
+            </div>
+        </section>
+    </div>
+
+    <script>
+        const socket = io();
+        let activeMarkets = new Set();
+
+        socket.on('connect', () => {
+            console.log('Connected to server');
+        });
+
+        socket.on('update', (data) => {
+            handleUpdate(data.type, data.data);
+        });
+
+        // Countdown timer loop
+        setInterval(() => {
+            activeMarkets.forEach(mid => {
+                const el = document.getElementById(`timer-${mid}`);
+                if (el) {
+                    const exp = el.dataset.expiration;
+                    if (exp) {
+                        const diff = parseInt(exp) - (Date.now() / 1000);
+                        if (diff > 0) {
+                            const mm = Math.floor(diff / 60);
+                            const ss = Math.floor(diff % 60);
+                            el.textContent = `${mm}m ${ss}s`;
+                            if (diff < 60) el.style.color = '#f85149';
+                        } else {
+                            el.textContent = "Ended";
+                            el.style.color = '#8b949e';
+                        }
+                    }
+                }
+            });
+        }, 1000);
+
+        function handleUpdate(type, data) {
+            if (type === 'status') {
+                const badge = document.getElementById('status-badge');
+                badge.textContent = data;
+                badge.className = 'status-badge ' + (data.includes('Connected') ? 'connected' : '');
+                return;
+            }
+
+            if (type === 'market_init') {
+                ensureMarketCard(data.market_id, data.question, data.expiration);
+                return;
+            }
+
+            if (type === 'market_ended') {
+                const card = document.getElementById(`card-${data.market_id}`);
+                if (card) {
+                    card.style.opacity = '0.5';
+                    const title = card.querySelector('.market-title');
+                    if (title) title.innerHTML += ' <span class="tag" style="background:#8b949e">ENDED</span>';
+                    // Optional: Remove after delay
+                    setTimeout(() => card.remove(), 5000);
+                    activeMarkets.delete(data.market_id);
+                }
+                return;
+            }
+
+            if (type === 'trade') {
+                addTradeLog(data);
+                return;
+            }
+
+            if (type === 'global_stats') {
+                document.getElementById('net-pnl').textContent = '$' + data.net_pnl.toFixed(2);
+                document.getElementById('net-pnl').style.color = data.net_pnl >= 0 ? '#3fb950' : '#f85149';
+                if (data.balance) {
+                    document.getElementById('total-balance').textContent = '$' + data.balance.toFixed(2);
+                }
+                return;
+            }
+
+            if (type === 'market_resolved') {
+                addPastMarketCard(data);
+                return;
+            }
+
+            // Market-specific updates (prices, position)
+            // Data should have 'market_id'
+            const marketId = data.market_id;
+            if (!marketId) {
+                // If specific market ID missing (e.g. global error), just log
+                if (type === 'error') alert(data);
+                return;
+            }
+
+            // ensureMarketCard(marketId, data.question || marketId); // This is now handled by market_init
+
+            if (type === 'prices') {
+                updatePrices(marketId, data);
+            } else if (type === 'position') {
+                updatePosition(marketId, data);
+            } else if (type === 'market_ended') {
+                removeMarketCard(marketId);
+            }
+        }
+
+        function ensureMarketCard(marketId, title, expiration = 0) {
+            if (activeMarkets.has(marketId)) return;
+            activeMarkets.add(marketId);
+
+            document.getElementById('fleet-header').textContent = `Active Markets (${activeMarkets.size})`;
+
+            const container = document.getElementById('markets-container');
+            const card = document.createElement('div');
+            card.className = 'market-card';
+            card.id = `card-${marketId}`;
+
+            card.innerHTML = `
+                <div class="market-header">
+                    <div>
+                        <div class="market-title">${title} <span class="tag" style="background:#238636; margin-left:8px">LIVE</span></div>
+                        <div class="market-slug" style="margin-top:2px;">
+                            ${marketId} 
+                            <span style="color:#8b949e; margin-left:10px">⏳ Ends in: <span id="timer-${marketId}" data-expiration="${expiration}" style="color:#c9d1d9; font-weight:bold">--</span></span>
+                        </div>
+                    </div>
+                    <div style="text-align:right">
+                         <div class="locked-status" id="status-${marketId}">Building...</div>
+                         <div style="font-size:0.8rem; color:#8b949e; margin-top:4px">ROI: <span id="roi-${marketId}">0.0%</span></div>
+                    </div>
+                </div>
+                <div class="market-grid">
+                    <!-- Prices -->
+                    <div class="sub-card">
+                        <div class="sub-label">Live Odds (Orderbook)</div>
+                        <div class="price-row">
+                            <span class="tag yes">YES</span> <span id="yes-${marketId}">--</span>
+                        </div>
+                        <div class="price-row" style="margin-top:4px">
+                            <span class="tag no">NO</span> <span id="no-${marketId}">--</span>
+                        </div>
+                        <div class="price-row" style="margin-top:4px; border-top:1px solid #30363d; padding-top:4px">
+                            <span>Comb</span> <span id="comb-${marketId}">--</span>
+                        </div>
+                    </div>
+                    
+                    <!-- Position -->
+                    <div class="sub-card">
+                        <div class="sub-label">Position Tracker</div>
+                        <div class="price-row">
+                            <span>YES Qty</span> <span id="qty-yes-${marketId}" style="font-family:monospace">0</span>
+                        </div>
+                        <div class="price-row">
+                            <span>NO Qty</span> <span id="qty-no-${marketId}" style="font-family:monospace">0</span>
+                        </div>
+                        <div class="price-row" style="margin-top:4px;">
+                            <span>Invested</span> <span id="invested-${marketId}">$0.00</span>
+                        </div>
+                    </div>
+                    
+                    <!-- Performance -->
+                    <div class="sub-card">
+                        <div class="sub-label">Performance</div>
+                        <div class="price-row">
+                            <span>Locked PnL</span> <span id="profit-${marketId}">$0.00</span>
+                        </div>
+                         <div class="price-row">
+                            <span>Pair Cost</span> <span id="pair-cost-${marketId}">0.000</span>
+                        </div>
+                    </div>
+                </div>
+            `;
+            container.insertBefore(card, container.firstChild);
+        }
+
+        function updatePrices(mid, data) {
+            // Safety check: if card doesn't exist, try to create it if we have context, or just return
+            if (!document.getElementById(`yes-${mid}`)) {
+                // We might not have 'question' here to create full card, so just return
+                // The 'market_init' event should have fired or will fire.
+                return;
+            }
+
+            const yesEl = document.getElementById(`yes-${mid}`);
+            if (yesEl) yesEl.textContent = data.yes.toFixed(3);
+
+            const noEl = document.getElementById(`no-${mid}`);
+            if (noEl) noEl.textContent = data.no.toFixed(3);
+
+            const combEl = document.getElementById(`comb-${mid}`);
+            if (combEl) {
+                combEl.textContent = data.combined.toFixed(3);
+                combEl.style.color = data.combined < 0.98 ? '#3fb950' : '#8b949e';
+            }
+        }
+
+        function updatePosition(mid, data) {
+            // Safety check
+            if (!document.getElementById(`qty-yes-${mid}`)) return;
+
+            document.getElementById(`qty-yes-${mid}`).textContent = data.qty_yes;
+            document.getElementById(`qty-no-${mid}`).textContent = data.qty_no;
+
+            document.getElementById(`invested-${mid}`).textContent = '$' + data.total_cost.toFixed(2);
+            document.getElementById(`pair-cost-${mid}`).textContent = data.pair_cost.toFixed(4);
+
+            const profitEl = document.getElementById(`profit-${mid}`);
+            profitEl.textContent = '$' + data.guaranteed_profit.toFixed(2);
+            profitEl.style.color = data.guaranteed_profit > 0 ? '#3fb950' : '#8b949e';
+
+            // Update Status
+            const statusEl = document.getElementById(`status-${mid}`);
+            if (data.is_locked) {
+                statusEl.textContent = "🔒 LOCKED";
+                statusEl.classList.add('active');
+            } else {
+                statusEl.textContent = "Building...";
+                statusEl.classList.remove('active');
+            }
+
+            // Calc ROI
+            const roiEl = document.getElementById(`roi-${mid}`);
+            if (data.total_cost > 0) {
+                const roi = (data.guaranteed_profit / data.total_cost) * 100;
+                roiEl.textContent = roi.toFixed(1) + '%';
+                roiEl.style.color = roi > 0 ? '#3fb950' : '#8b949e';
+            } else {
+                roiEl.textContent = '0.0%';
+            }
+        }
+
+        function addTradeLog(trade) {
+            const list = document.getElementById('trades-list');
+            const ph = list.querySelector('.trade-placeholder');
+            if (ph) ph.remove();
+
+            const div = document.createElement('div');
+            div.className = 'trade-item ' + trade.side.toLowerCase();
+            div.style.fontSize = '0.85rem';
+            div.innerHTML = `
+                <span style="color:#8b949e">${new Date().toLocaleTimeString()}</span>
+                <strong>${trade.side}</strong> 
+                <span>${trade.shares}x @ ${trade.price}</span>
+                <span style="opacity:0.7">(${trade.market_id.split('-')[0]})</span>
+            `;
+            list.insertBefore(div, list.firstChild);
+        }
+
+        async function startTrading() {
+            const config = {
+                strategy_type: document.getElementById('strategy').value,
+                balance: parseFloat(document.getElementById('balance').value),
+                max_position: parseFloat(document.getElementById('max-position').value),
+            };
+
+            try {
+                const resp = await fetch('/api/start', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify(config)
+                });
+
+                if (resp.ok) {
+                    document.getElementById('btn-start').disabled = true;
+                    document.getElementById('btn-stop').disabled = false;
+                    document.getElementById('status-badge').textContent = 'Starting Fleet...';
+                    document.getElementById('markets-container').innerHTML = '';
+                    activeMarkets.clear();
+                }
+            } catch (e) {
+                console.error(e);
+            }
+        }
+
+        async function stopTrading() {
+            await fetch('/api/stop', { method: 'POST' });
+            document.getElementById('btn-start').disabled = false;
+            document.getElementById('btn-stop').disabled = true;
+            document.getElementById('status-badge').textContent = 'Stopped';
+        }
+
+        async function resetData() {
+            if (confirm("Reset data?")) {
+                await fetch('/api/reset', { method: 'POST' });
+                window.location.reload();
+            }
+        }
+        function removeMarketCard(mid) {
+            if (activeMarkets.has(mid)) {
+                activeMarkets.delete(mid);
+                const card = document.getElementById(`card-${mid}`);
+                if (card) {
+                    card.style.opacity = '0.5';
+                    setTimeout(() => card.remove(), 1000);
+                }
+                document.getElementById('fleet-header').textContent = `Active Markets (${activeMarkets.size})`;
+            }
+        }
+
+        function addPastMarketCard(data) {
+            const container = document.getElementById('past-markets-container');
+            const card = document.createElement('div');
+            card.className = 'market-card';
+            card.style.opacity = '0.9';
+            card.style.borderLeft = data.pnl >= 0 ? '4px solid #3fb950' : '4px solid #f85149';
+
+            card.innerHTML = `
+                <div class="market-header">
+                    <div>
+                        <div class="market-title">${data.question || data.market_id} <span class="tag" style="background:${data.winner === 'YES' ? '#3fb950' : '#f85149'}">${data.winner} WON</span></div>
+                    </div>
+                </div>
+                <div class="card-grid">
+                    <div class="sub-card">
+                        <div class="sub-label">Result</div>
+                        <div class="price-row">
+                            <span>Payout</span> <span>$${data.payout.toFixed(2)}</span>
+                        </div>
+                        <div class="price-row">
+                            <span>Cost</span> <span>$${data.cost.toFixed(2)}</span>
+                        </div>
+                         <div class="price-row" style="margin-top:4px; font-weight:700">
+                            <span>Realized PnL</span> <span style="color:${data.pnl >= 0 ? '#3fb950' : '#f85149'}">$${data.pnl.toFixed(2)}</span>
+                        </div>
+                    </div>
+                </div>
+            `;
+            container.insertBefore(card, container.firstChild);
+        }
+
+        async function checkStatus() {
+            try {
+                const resp = await fetch('/api/status');
+                const data = await resp.json();
+
+                if (data.running) {
+                    document.getElementById('btn-start').disabled = true;
+                    document.getElementById('btn-stop').disabled = false;
+                    document.getElementById('status-badge').textContent = 'Running';
+                    document.getElementById('status-badge').className = 'status-badge status-active';
+
+                    // Restore markets
+                    if (data.markets) {
+                        data.markets.forEach(m => {
+                            ensureMarketCard(m.id, m.question);
+                            // If we have strategy status, maybe update pos?
+                            // But usually WS will send next update soon.
+                        });
+                    }
+                }
+            } catch (e) {
+                console.error("Status check failed", e);
+            }
+        }
+
+        // Init
+        checkStatus();
+    </script>
+</body>
+
+</html>
